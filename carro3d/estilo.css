@@ -133,6 +133,8 @@ button { font: inherit; color: inherit; cursor: pointer; }
 /* Câmera livre */
 .acoes button.ativo { background: var(--azul); color: #06121f; border-color: var(--azul); }
 .acoes .ico { display: none; }
+#btnCentro { display: inline-flex; align-items: center; gap: 6px; }
+#btnCentro .mira { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; }
 .livre { position: fixed; left: 16px; bottom: 74px; display: flex; align-items: flex-end; gap: 14px; z-index: 5; }
 .livre .joystick, .livre .altura { display: none; }
 .livre .sair { padding: 8px 12px; border-radius: 10px; background: var(--painel); border: 1px solid var(--borda); }
@@ -146,4 +148,7 @@ button { font: inherit; color: inherit; cursor: pointer; }
 @media (max-width: 760px) {
   .acoes .ico { display: inline; }
   .acoes .txt { display: none; }
+  /* no celular o recentralizar vira um botão redondo flutuante, acima dos filtros */
+  #btnCentro { position: fixed; right: 12px; bottom: calc(146px + env(safe-area-inset-bottom)); width: 48px; height: 48px; padding: 0; justify-content: center; border-radius: 50%; z-index: 4; box-shadow: 0 4px 14px rgba(0, 0, 0, 0.45); }
+  #btnCentro .mira { width: 24px; height: 24px; }
 }

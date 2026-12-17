@@ -292,6 +292,8 @@ function carregarVeiculo() {
     // classifica antes de mudar de pai (o hatch usa o nome do grupo "Car_Interior")
     for (const o of malhas) o.userData.classe = CFG.classificar(o);
     if (CFG.recortar) for (const o of malhas) recortar(o, CFG.recortar);
+    // modelos escaneados às vezes vêm sem normais: sem elas o raio-X não desenha o contorno
+    for (const o of malhas) if (!o.geometry.attributes.normal) o.geometry.computeVertexNormals();
     for (const o of malhas) veiculo.attach(o);
     if (giro) {
       veiculo.rotation.y = giro.rotY;
@@ -338,13 +340,16 @@ function carregarVeiculo() {
 }
 
 // câmera inicial conforme o tamanho do veículo
+const vistaInicial = { alvo: new THREE.Vector3(), cam: new THREE.Vector3() };
 function enquadrar() {
   const caixa = new THREE.Box3();
   veiculo.traverse((o) => { if (o.isMesh && o.visible) caixa.expandByObject(o); }); // ignora o disco de chão escondido
   const tam = caixa.getSize(new THREE.Vector3());
   const L = Math.max(tam.x, tam.z);
-  controles.target.set(0, tam.y * 0.42, L * 0.04);
-  camera.position.set(L * 0.78, tam.y * 0.5 + L * 0.24, L * 0.74);
+  vistaInicial.alvo.set(0, tam.y * 0.42, L * 0.04);
+  vistaInicial.cam.set(L * 0.78, tam.y * 0.5 + L * 0.24, L * 0.74);
+  controles.target.copy(vistaInicial.alvo);
+  camera.position.copy(vistaInicial.cam);
   controles.minDistance = L * 0.17;
   controles.maxDistance = L * 2.6;
   controles.update();
@@ -541,6 +546,16 @@ function voarPara(p) {
     t: 0,
     alvoIni: controles.target.clone(), alvoFim: alvo,
     camIni: camera.position.clone(), camFim: alvo.clone().addScaledVector(dir, dist),
+  };
+}
+
+// volta a câmera para a vista do começo (sai da câmera livre, se estiver nela)
+function recentralizar() {
+  if (livre.ativo) alternarLivre();
+  voo = {
+    t: 0,
+    alvoIni: controles.target.clone(), alvoFim: vistaInicial.alvo.clone(),
+    camIni: camera.position.clone(), camFim: vistaInicial.cam.clone(),
   };
 }
 
@@ -831,8 +846,9 @@ canvas.addEventListener('wheel', (e) => {
   camera.position.addScaledVector(dir, -e.deltaY * 0.0015 * (controles.maxDistance / 2.6) * 0.3);
 }, { passive: false });
 window.addEventListener('keydown', (e) => {
-  if (e.target.closest('input, select, textarea')) return;
+  if (e.target.closest?.('input, select, textarea')) return;
   if (e.code === 'KeyC' && !e.ctrlKey && !e.metaKey) { alternarLivre(); return; }
+  if (e.code === 'KeyR' && !e.ctrlKey && !e.metaKey) { recentralizar(); return; }
   if (!livre.ativo) return;
   livre.teclas.add(e.code);
   if (e.code.startsWith('Arrow') || e.code === 'Space') e.preventDefault();
@@ -864,6 +880,7 @@ window.addEventListener('blur', () => livre.teclas.clear());
     for (const ev of ['pointerup', 'pointercancel']) b.addEventListener(ev, () => { livre.altura = 0; });
   }
   $('btnLivre').addEventListener('click', alternarLivre);
+  $('btnCentro').addEventListener('click', recentralizar);
   $('sairLivre').addEventListener('click', alternarLivre);
 })();
 
