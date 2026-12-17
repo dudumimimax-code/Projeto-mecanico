@@ -1,0 +1,7 @@
+# modelos originais (pesados) e zips baixados do Sketchfab
+assets/originais/
+*.zip
+# coisas locais
+.claude/
+carro3d/ver.html
+contexto.md

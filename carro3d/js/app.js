@@ -1,0 +1,732 @@
+// Oficina 3D · veículo por dentro
+// Carrega a lataria (GLB) do veículo escolhido, encaixa as peças feitas em código
+// e cuida do clique, da ficha e das marcações.
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import { CATALOGO, SISTEMAS } from './catalogo.js';
+import { VEICULOS, PADRAO } from './veiculos.js';
+
+const ID_VEICULO = VEICULOS[new URLSearchParams(location.search).get('v')] ? new URLSearchParams(location.search).get('v') : PADRAO;
+const CFG = VEICULOS[ID_VEICULO];
+const PRONTOS = ['carro']; // os outros entram quando as peças estiverem prontas
+const MODULO_PECAS = { carro: './pecas.js', picape: './pecas_picape.js', moto: './pecas_moto.js' };
+// medidas do hatch, onde as peças de pecas.js foram encaixadas (os outros carros usam as mesmas peças, esticadas)
+const HATCH = { entreEixos: 2.313, bitola: 1.292, raio: 0.318, chao: -0.687, meio: -0.0485 };
+const CHAO_Y = 0;
+const EIXO_Y = new THREE.Vector3(0, 1, 0);
+const CORES_STATUS = { ok: new THREE.Color(0x2e9e5b), atencao: new THREE.Color(0xf2a400), trocar: new THREE.Color(0xe03131) };
+const NOME_STATUS = { ok: 'OK', atencao: 'Atenção', trocar: 'Trocar' };
+const CHAVE_STATUS = 'oficina3d:status:' + ID_VEICULO;
+
+const $ = (id) => document.getElementById(id);
+
+// ---------------------------------------------------------------------------
+// Cena
+// ---------------------------------------------------------------------------
+const canvas = $('cena');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.05;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+
+const cena = new THREE.Scene();
+cena.background = new THREE.Color(0x0e1319);
+const pmrem = new THREE.PMREMGenerator(renderer);
+cena.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+cena.environmentIntensity = 0.85;
+
+const camera = new THREE.PerspectiveCamera(38, 1, 0.05, 60);
+camera.position.set(3.6, 1.7, 3.4);
+
+const controles = new OrbitControls(camera, canvas);
+controles.target.set(0, -0.15, 0.25);
+controles.enableDamping = true;
+controles.dampingFactor = 0.08;
+controles.minDistance = 0.6;
+controles.maxDistance = 9;
+controles.maxPolarAngle = Math.PI * 0.53;
+
+const sol = new THREE.DirectionalLight(0xffffff, 1.6);
+sol.position.set(3, 6, 4);
+sol.castShadow = true;
+sol.shadow.mapSize.set(2048, 2048);
+Object.assign(sol.shadow.camera, { left: -3, right: 3, top: 3, bottom: -3, near: 1, far: 15 });
+sol.shadow.bias = -0.0004;
+cena.add(sol);
+cena.add(new THREE.HemisphereLight(0xcfe3ff, 0x1a1f26, 0.6));
+
+// chão: sombra + grade discreta
+const chao = new THREE.Mesh(new THREE.CircleGeometry(6, 64), new THREE.ShadowMaterial({ opacity: 0.4 }));
+chao.rotation.x = -Math.PI / 2;
+chao.position.y = CHAO_Y;
+chao.receiveShadow = true;
+cena.add(chao);
+const grade = new THREE.PolarGridHelper(5, 16, 10, 64, 0x2a3644, 0x1a222c);
+grade.position.y = CHAO_Y + 0.001;
+cena.add(grade);
+
+// ---------------------------------------------------------------------------
+// Material "raio-X" da lataria (brilha nas bordas, transparente no meio)
+// ---------------------------------------------------------------------------
+const matFantasma = new THREE.ShaderMaterial({
+  uniforms: { cor: { value: new THREE.Color(0x7fb8ff) }, forca: { value: 0.55 } },
+  vertexShader: `
+    varying vec3 vN; varying vec3 vV;
+    void main() {
+      vec4 mv = modelViewMatrix * vec4(position, 1.0);
+      vN = normalize(normalMatrix * normal);
+      vV = normalize(-mv.xyz);
+      gl_Position = projectionMatrix * mv;
+    }`,
+  fragmentShader: `
+    uniform vec3 cor; uniform float forca;
+    varying vec3 vN; varying vec3 vV;
+    void main() {
+      float f = pow(1.0 - abs(dot(normalize(vN), normalize(vV))), 2.4);
+      gl_FragColor = vec4(cor, clamp(0.025 + f * forca, 0.0, 0.7));
+    }`,
+  transparent: true,
+  depthWrite: false,
+  side: THREE.DoubleSide,
+});
+
+// ---------------------------------------------------------------------------
+// Estado
+// ---------------------------------------------------------------------------
+const pecas = new Map(); // id → { id, base, lado, info, raiz, malhas[], centro, direcao, doModelo }
+const lataria = { corpo: [], vidros: [], interior: [] };
+let modo = 'raiox';
+let sistemaAtivo = null;
+let selecionada = null;
+let sobre = null;
+let explosao = 0;
+let direcaoExplosao = () => new THREE.Vector3();
+let status = lerStatus();
+
+function lerStatus() {
+  try {
+    const antigo = ID_VEICULO === 'hatch' ? localStorage.getItem('oficina3d:status') : null; // versão de um veículo só
+    return JSON.parse(localStorage.getItem(CHAVE_STATUS) || antigo) || {};
+  } catch { return {}; }
+}
+function salvarStatus() {
+  try { localStorage.setItem(CHAVE_STATUS, JSON.stringify(status)); } catch { /* modo anônimo */ }
+}
+
+function nomeCompleto(p) {
+  return p.lado ? `${p.info.nome} · ${p.lado}` : p.info.nome;
+}
+
+// ---------------------------------------------------------------------------
+// Registro das peças
+// ---------------------------------------------------------------------------
+function registrar(id, base, lado, raiz, malhas, doModelo) {
+  const info = CATALOGO[base];
+  if (!info) { console.warn('Peça sem ficha no catálogo:', base); return; }
+  let p = pecas.get(id);
+  if (!p) {
+    p = { id, base, lado, info, raiz, malhas: [], doModelo, centro: new THREE.Vector3(), direcao: new THREE.Vector3(), direcaoMundo: new THREE.Vector3(), basePos: raiz.position.clone() };
+    pecas.set(id, p);
+  }
+  for (const m of malhas) {
+    // cada malha ganha o próprio material, para poder pintar o status sem afetar as outras
+    m.material = m.material.clone();
+    m.userData.pecaId = id;
+    m.userData.base = {
+      cor: m.material.color ? m.material.color.clone() : null,
+      emissivo: m.material.emissive ? m.material.emissive.clone() : null,
+      opacidade: m.material.opacity,
+      transparente: m.material.transparent,
+      depthWrite: m.material.depthWrite,
+    };
+    p.malhas.push(m);
+  }
+}
+
+// Junta as malhas de uma peça por material (menos chamadas de desenho no celular)
+function juntarPorMaterial(grupo) {
+  grupo.updateMatrixWorld(true);
+  const inversa = new THREE.Matrix4().copy(grupo.matrixWorld).invert();
+  const porMaterial = new Map();
+  const manter = [];
+  grupo.traverse((o) => {
+    if (!o.isMesh) return;
+    if (o.userData.capa) { manter.push(o); return; }
+    const geo = o.geometry.index ? o.geometry.toNonIndexed() : o.geometry.clone();
+    geo.applyMatrix4(new THREE.Matrix4().multiplyMatrices(inversa, o.matrixWorld));
+    for (const nome of Object.keys(geo.attributes)) if (!['position', 'normal', 'uv'].includes(nome)) geo.deleteAttribute(nome);
+    if (!geo.attributes.uv) geo.setAttribute('uv', new THREE.Float32BufferAttribute(new Float32Array(geo.attributes.position.count * 2), 2));
+    geo.clearGroups();
+    if (!porMaterial.has(o.material)) porMaterial.set(o.material, []);
+    porMaterial.get(o.material).push(geo);
+  });
+  const capas = manter.map((o) => {
+    const m = o.clone();
+    m.applyMatrix4(new THREE.Matrix4().multiplyMatrices(inversa, o.parent.matrixWorld));
+    return m;
+  });
+  grupo.clear();
+  for (const [mat, geos] of porMaterial) {
+    const m = new THREE.Mesh(mergeGeometries(geos, false), mat);
+    m.castShadow = true;
+    m.receiveShadow = true;
+    grupo.add(m);
+  }
+  for (const c of capas) grupo.add(c);
+  const malhas = [];
+  grupo.traverse((o) => { if (o.isMesh) malhas.push(o); });
+  return malhas;
+}
+
+const mecanica = new THREE.Group();
+mecanica.name = 'mecanica';
+cena.add(mecanica);
+
+async function montarMecanica(info) {
+  const mod = await import(MODULO_PECAS[CFG.mecanica]);
+  if (CFG.mecanica === 'carro') {
+    // as peças foram feitas no hatch: esticamos para a bitola, o entre-eixos e a roda deste carro
+    const k = new THREE.Vector3(info.bitola / HATCH.bitola, info.raio / HATCH.raio, info.entreEixos / HATCH.entreEixos);
+    mecanica.scale.copy(k);
+    mecanica.position.set(0, -HATCH.chao * k.y, -HATCH.meio * k.z);
+  }
+  direcaoExplosao = mod.explodir;
+  for (const g of mod.montarPecas(CFG, info)) {
+    const { id, base, lado } = g.userData.peca;
+    mecanica.add(g);
+    const malhas = juntarPorMaterial(g);
+    if (g.userData.pneu) malhas.forEach((m) => { m.userData.pneu = true; });
+    registrar(id, base, lado, g, malhas, false);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Lataria: carrega, separa (no pacote de carros), coloca no quadro padrão e classifica
+// ---------------------------------------------------------------------------
+const veiculo = new THREE.Group();
+veiculo.name = 'veiculo';
+cena.add(veiculo);
+
+// tira triângulos de fora do veículo (o escaneamento veio com chão e meio-fio)
+function recortar(m, fora) {
+  const g = m.geometry, pos = g.attributes.position, idx = g.index;
+  const a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3();
+  const n = idx ? idx.count : pos.count;
+  const manter = [];
+  for (let i = 0; i < n; i += 3) {
+    const i0 = idx ? idx.getX(i) : i, i1 = idx ? idx.getX(i + 1) : i + 1, i2 = idx ? idx.getX(i + 2) : i + 2;
+    a.fromBufferAttribute(pos, i0).applyMatrix4(m.matrixWorld);
+    b.fromBufferAttribute(pos, i1).applyMatrix4(m.matrixWorld);
+    c.fromBufferAttribute(pos, i2).applyMatrix4(m.matrixWorld);
+    if (!fora(a.add(b).add(c).multiplyScalar(1 / 3))) manter.push(i0, i1, i2);
+  }
+  g.setIndex(manter);
+}
+
+// o pacote traz 10 carros espalhados e girados: pega um, acha as 4 rodas e calcula o giro
+function separarDoPacote(todas) {
+  const corpo = todas.filter((m) => m.name.startsWith(CFG.doPacote));
+  const caixa = new THREE.Box3();
+  corpo.forEach((m) => caixa.expandByObject(m));
+  caixa.expandByScalar(0.05);
+  const centroDe = (m) => new THREE.Box3().setFromObject(m).getCenter(new THREE.Vector3());
+  const rodas = [];
+  for (const m of todas) {
+    if (!m.name.startsWith('Wheel')) continue;
+    const c = centroDe(m);
+    if (c.x < caixa.min.x || c.x > caixa.max.x || c.z < caixa.min.z || c.z > caixa.max.z) continue;
+    let r = rodas.find((r) => r.c.distanceTo(c) < 0.3);
+    if (!r) rodas.push(r = { c, malhas: [], caixa: new THREE.Box3() });
+    r.malhas.push(m);
+    r.caixa.expandByObject(m);
+  }
+  rodas.forEach((r) => r.caixa.getCenter(r.c));
+  if (rodas.length !== 4) console.warn('Esperava 4 rodas e achei', rodas.length);
+  // o par de rodas mais próximas é um eixo; as outras duas, o outro
+  let melhor = null;
+  for (let i = 1; i < 4; i++) {
+    const outros = [1, 2, 3].filter((j) => j !== i);
+    const d = rodas[0].c.distanceTo(rodas[i].c) + rodas[outros[0]].c.distanceTo(rodas[outros[1]].c);
+    if (!melhor || d < melhor.d) melhor = { d, e1: [rodas[0], rodas[i]], e2: outros.map((j) => rodas[j]) };
+  }
+  const meio = (e) => e[0].c.clone().add(e[1].c).multiplyScalar(0.5);
+  let A = meio(melhor.e1), B = meio(melhor.e2);
+  if ((A.x + A.z < B.x + B.z) !== !!CFG.inverter) [A, B] = [B, A]; // A = eixo da frente
+  const frente = A.clone().sub(B).setY(0).normalize();
+  const rotY = -Math.atan2(frente.x, frente.z);
+  const chao = Math.min(...rodas.map((r) => r.caixa.min.y));
+  const M = A.clone().add(B).multiplyScalar(0.5);
+  const giro = { rotY, pos: M.clone().setY(0).applyAxisAngle(EIXO_Y, rotY).negate().setY(-chao) };
+  // nomeia cada roda pela posição (frente/trás, esquerda/direita)
+  for (const r of rodas) {
+    const rel = r.c.clone().sub(M).applyAxisAngle(EIXO_Y, rotY);
+    const eixo = rel.z > 0 ? 'dianteiro' : 'traseiro', lado = rel.x > 0 ? 'esquerdo' : 'direito';
+    const peca = { id: `pneu_${eixo[0]}${lado[0]}`, base: 'pneu', lado: `${eixo} ${lado}`, pneu: true };
+    r.malhas.forEach((m) => { m.userData.roda = peca; });
+  }
+  const info = {
+    entreEixos: A.distanceTo(B),
+    bitola: (melhor.e1[0].c.distanceTo(melhor.e1[1].c) + melhor.e2[0].c.distanceTo(melhor.e2[1].c)) / 2,
+    raio: rodas.reduce((s, r) => s + (r.caixa.max.y - r.caixa.min.y) / 2, 0) / rodas.length,
+  };
+  return { malhas: [...corpo, ...rodas.flatMap((r) => r.malhas)], info, giro };
+}
+
+function carregarVeiculo() {
+  const loader = new GLTFLoader();
+  loader.setMeshoptDecoder(MeshoptDecoder);
+  loader.load(CFG.modelo, async (gltf) => {
+    const raiz = gltf.scene;
+    raiz.updateMatrixWorld(true);
+    let malhas = [];
+    raiz.traverse((o) => { if (o.isMesh) malhas.push(o); });
+    let info = CFG.medidas, giro = null;
+    if (CFG.doPacote) ({ malhas, info, giro } = separarDoPacote(malhas));
+    // classifica antes de mudar de pai (o hatch usa o nome do grupo "Car_Interior")
+    for (const o of malhas) o.userData.classe = CFG.classificar(o);
+    if (CFG.recortar) for (const o of malhas) recortar(o, CFG.recortar);
+    for (const o of malhas) veiculo.attach(o);
+    if (giro) {
+      veiculo.rotation.y = giro.rotY;
+      veiculo.position.copy(giro.pos);
+    } else {
+      const a = CFG.ajuste;
+      veiculo.scale.setScalar(a.escala);
+      veiculo.rotation.y = a.rotY;
+      veiculo.position.set(...a.centro).applyAxisAngle(EIXO_Y, a.rotY).multiplyScalar(a.escala).negate();
+    }
+    veiculo.updateMatrixWorld(true);
+
+    for (const o of malhas) {
+      const cl = o.userData.classe;
+      if (cl.tipo === 'ocultar') { o.visible = false; continue; }
+      o.castShadow = true;
+      o.receiveShadow = true;
+      if (cl.tipo === 'peca') {
+        o.userData.pneu = !!cl.peca.pneu;
+        o.userData.interior = !!cl.interior;
+        registrar(cl.peca.id, cl.peca.base, cl.peca.lado || null, o, [o], true);
+        continue;
+      }
+      o.userData.materialReal = o.material;
+      if (cl.tipo === 'vidro') lataria.vidros.push(o);
+      else if (cl.tipo === 'interior') lataria.interior.push(o);
+      else lataria.corpo.push(o);
+    }
+
+    await montarMecanica(info);
+    enquadrar();
+    calcularCentros();
+    aplicarModo();
+    montarInterface();
+    $('carregando').classList.add('fim');
+    setTimeout(() => { $('carregando').hidden = true; }, 450);
+    setTimeout(() => $('dicaUso').classList.add('some'), 6000);
+  }, (ev) => {
+    if (ev.total) $('progresso').style.width = `${Math.round((ev.loaded / ev.total) * 100)}%`;
+  }, (erro) => {
+    console.error(erro);
+    $('carregando').querySelector('span').textContent = 'Não consegui carregar o modelo.';
+  });
+}
+
+// câmera inicial conforme o tamanho do veículo
+function enquadrar() {
+  const caixa = new THREE.Box3().setFromObject(veiculo);
+  const tam = caixa.getSize(new THREE.Vector3());
+  const L = Math.max(tam.x, tam.z);
+  controles.target.set(0, tam.y * 0.42, L * 0.04);
+  camera.position.set(L * 0.78, tam.y * 0.5 + L * 0.24, L * 0.74);
+  controles.minDistance = L * 0.17;
+  controles.maxDistance = L * 2.6;
+  controles.update();
+}
+
+// centro de cada peça e direção da vista explodida (calculada no quadro das peças)
+function calcularCentros() {
+  mecanica.updateMatrixWorld(true);
+  const caixa = new THREE.Box3();
+  for (const p of pecas.values()) {
+    caixa.makeEmpty();
+    for (const m of p.malhas) caixa.expandByObject(m);
+    caixa.getCenter(p.centro);
+    if (p.doModelo) { p.direcao.set(0, 0, 0); p.direcaoMundo.set(0, 0, 0); continue; }
+    p.direcao.copy(direcaoExplosao(mecanica.worldToLocal(p.centro.clone()), p));
+    p.direcaoMundo.copy(p.direcao).multiply(mecanica.scale);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Modos de ver: lataria, raio-X, só mecânica
+// ---------------------------------------------------------------------------
+function aplicarModo() {
+  const interior = $('mostrarInterior').checked;
+  veiculo.visible = true;
+  for (const o of lataria.corpo) {
+    o.visible = modo !== 'mecanica';
+    o.material = modo === 'raiox' ? matFantasma : o.userData.materialReal;
+    o.renderOrder = modo === 'raiox' ? 10 : 0;
+    o.castShadow = modo === 'lataria';
+  }
+  for (const o of lataria.vidros) o.visible = modo === 'lataria';
+  for (const o of lataria.interior) o.visible = modo === 'lataria' || (modo === 'raiox' && interior);
+  mecanica.visible = modo !== 'lataria';
+  for (const p of pecas.values()) {
+    if (!p.doModelo) continue;
+    for (const m of p.malhas) {
+      // pedais, volante e freio de mão ficam junto com o interior na lataria; pneus e luzes sempre
+      m.visible = modo === 'lataria' ? true : (m.userData.interior ? true : modo === 'raiox' || m.userData.pneu);
+    }
+  }
+  document.querySelectorAll('.modos button').forEach((b) => b.classList.toggle('ativo', b.dataset.modo === modo));
+  for (const p of pecas.values()) pintar(p);
+}
+
+// ---------------------------------------------------------------------------
+// Pintura de cada peça: status, seleção, filtro de sistema
+// ---------------------------------------------------------------------------
+const AZUL_SEL = new THREE.Color(0x2f7dff);
+function pintar(p) {
+  const st = status[p.id];
+  const foraDoFiltro = sistemaAtivo && p.info.sistema !== sistemaAtivo;
+  const sel = selecionada === p;
+  const hover = sobre === p && !sel;
+  for (const m of p.malhas) {
+    const b = m.userData.base;
+    const mat = m.material;
+    if (b.cor) {
+      mat.color.copy(b.cor);
+      if (st) mat.color.lerp(CORES_STATUS[st], 0.75);
+    }
+    if (b.emissivo) {
+      mat.emissive.copy(b.emissivo);
+      if (st) mat.emissive.copy(CORES_STATUS[st]).multiplyScalar(0.22);
+      if (sel) mat.emissive.copy(AZUL_SEL).multiplyScalar(0.55);
+      else if (hover) mat.emissive.add(new THREE.Color(0x1c3550));
+    }
+    // pneus ficam meio transparentes no raio-X, para ver os freios
+    const pneuFantasma = m.userData.pneu && modo !== 'lataria' && !sel && !st;
+    const fantasma = foraDoFiltro || pneuFantasma;
+    mat.transparent = fantasma || b.transparente;
+    mat.opacity = foraDoFiltro ? 0.07 : pneuFantasma ? 0.28 : b.opacidade;
+    mat.depthWrite = fantasma ? false : b.depthWrite;
+    mat.needsUpdate = true;
+  }
+}
+function pintarTudo() { for (const p of pecas.values()) pintar(p); }
+
+// ---------------------------------------------------------------------------
+// Vista explodida
+// ---------------------------------------------------------------------------
+function aplicarExplosao() {
+  for (const p of pecas.values()) {
+    if (p.doModelo) continue;
+    p.raiz.position.copy(p.basePos).addScaledVector(p.direcao, explosao);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Clique e passar o mouse
+// ---------------------------------------------------------------------------
+const raio = new THREE.Raycaster();
+const ponteiro = new THREE.Vector2();
+let inicioToque = null;
+
+function alvos() {
+  const lista = [];
+  for (const p of pecas.values()) {
+    if (sistemaAtivo && p.info.sistema !== sistemaAtivo) continue;
+    if (!p.doModelo && !mecanica.visible) continue;
+    for (const m of p.malhas) if (m.visible && !m.userData.capa) lista.push(m);
+  }
+  return lista;
+}
+
+function pecaEm(x, y) {
+  const r = canvas.getBoundingClientRect();
+  ponteiro.set(((x - r.left) / r.width) * 2 - 1, -((y - r.top) / r.height) * 2 + 1);
+  raio.setFromCamera(ponteiro, camera);
+  const hit = raio.intersectObjects(alvos(), false)[0];
+  return hit ? pecas.get(hit.object.userData.pecaId) : null;
+}
+
+canvas.addEventListener('pointerdown', (e) => { inicioToque = { x: e.clientX, y: e.clientY }; });
+canvas.addEventListener('pointerup', (e) => {
+  if (!inicioToque) return;
+  const moveu = Math.hypot(e.clientX - inicioToque.x, e.clientY - inicioToque.y) > 6;
+  inicioToque = null;
+  if (moveu) return;
+  const p = pecaEm(e.clientX, e.clientY);
+  if (p) selecionar(p, true);
+  else fecharFicha();
+});
+
+let ultimoMov = null;
+canvas.addEventListener('pointermove', (e) => { if (e.pointerType === 'mouse') ultimoMov = e; });
+canvas.addEventListener('pointerleave', () => { ultimoMov = null; definirSobre(null); });
+
+function definirSobre(p, e) {
+  const rotulo = $('rotulo');
+  if (p !== sobre) {
+    const antes = sobre;
+    sobre = p;
+    if (antes) pintar(antes);
+    if (p) pintar(p);
+    canvas.style.cursor = p ? 'pointer' : '';
+  }
+  if (p && e) {
+    rotulo.hidden = false;
+    rotulo.textContent = nomeCompleto(p);
+    rotulo.style.left = e.clientX + 'px';
+    rotulo.style.top = e.clientY + 'px';
+  } else rotulo.hidden = true;
+}
+
+// ---------------------------------------------------------------------------
+// Seleção, câmera e ficha
+// ---------------------------------------------------------------------------
+let voo = null;
+function voarPara(p) {
+  const alvo = p.centro.clone();
+  if (!p.doModelo) alvo.addScaledVector(p.direcaoMundo, explosao);
+  const dir = camera.position.clone().sub(controles.target).normalize();
+  const L = controles.maxDistance / 2.6;
+  const dist = THREE.MathUtils.clamp(camera.position.distanceTo(controles.target), L * 0.28, L * 0.56);
+  voo = {
+    t: 0,
+    alvoIni: controles.target.clone(), alvoFim: alvo,
+    camIni: camera.position.clone(), camFim: alvo.clone().addScaledVector(dir, dist),
+  };
+}
+
+function selecionar(p, voar) {
+  const antes = selecionada;
+  selecionada = p;
+  if (antes) pintar(antes);
+  pintar(p);
+  mostrarFicha(p);
+  if (voar) voarPara(p);
+  fecharGavetas();
+}
+
+function mostrarFicha(p) {
+  const f = p.info;
+  $('fichaSistema').textContent = SISTEMAS[f.sistema];
+  $('fichaNome').textContent = nomeCompleto(p);
+  $('fichaFaz').textContent = f.faz;
+  const lista = (el, itens) => { el.replaceChildren(...itens.map((t) => Object.assign(document.createElement('li'), { textContent: t }))); };
+  lista($('fichaSinais'), f.sinais);
+  lista($('fichaDefeitos'), f.defeitos);
+  $('fichaTroca').textContent = f.troca;
+  document.querySelectorAll('#fichaStatus button').forEach((b) => b.classList.toggle('ativo', status[p.id] === b.dataset.status));
+  $('ficha').hidden = false;
+  $('ficha').scrollTop = 0;
+}
+
+function fecharFicha() {
+  $('ficha').hidden = true;
+  const antes = selecionada;
+  selecionada = null;
+  if (antes) pintar(antes);
+}
+
+$('fecharFicha').addEventListener('click', fecharFicha);
+$('fichaStatus').addEventListener('click', (e) => {
+  const b = e.target.closest('button');
+  if (!b || !selecionada) return;
+  const st = b.dataset.status;
+  if (status[selecionada.id] === st) delete status[selecionada.id];
+  else status[selecionada.id] = st;
+  salvarStatus();
+  mostrarFicha(selecionada);
+  pintar(selecionada);
+  atualizarOrcamento();
+});
+
+// ---------------------------------------------------------------------------
+// Interface: modos, sistemas, gavetas
+// ---------------------------------------------------------------------------
+function montarInterface() {
+  document.querySelectorAll('.modos button').forEach((b) => b.addEventListener('click', () => { modo = b.dataset.modo; aplicarModo(); }));
+  $('mostrarInterior').addEventListener('change', aplicarModo);
+  $('explodir').addEventListener('input', (e) => { explosao = +e.target.value; aplicarExplosao(); });
+
+  // botões de sistema, com a contagem de peças
+  const contagem = {};
+  for (const p of pecas.values()) contagem[p.info.sistema] = (contagem[p.info.sistema] || 0) + 1;
+  const nav = $('sistemas');
+  const botao = (chave, texto, n) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.dataset.sistema = chave || '';
+    b.textContent = texto;
+    if (n) b.append(Object.assign(document.createElement('small'), { textContent: n }));
+    b.addEventListener('click', () => filtrarSistema(chave));
+    return b;
+  };
+  nav.append(botao(null, 'Tudo'));
+  for (const [chave, nome] of Object.entries(SISTEMAS)) if (contagem[chave]) nav.append(botao(chave, nome, contagem[chave]));
+  nav.firstChild.classList.add('ativo');
+
+  $('btnPecas').addEventListener('click', () => abrirGaveta('gavetaPecas'));
+  $('btnOrcamento').addEventListener('click', () => abrirGaveta('gavetaOrcamento'));
+  document.querySelectorAll('[data-fechar]').forEach((b) => b.addEventListener('click', () => { $(b.dataset.fechar).hidden = true; }));
+  $('busca').addEventListener('input', montarListaPecas);
+  $('copiarResumo').addEventListener('click', copiarResumo);
+  $('limparStatus').addEventListener('click', () => {
+    status = {};
+    salvarStatus();
+    pintarTudo();
+    atualizarOrcamento();
+    if (selecionada) mostrarFicha(selecionada);
+  });
+  montarListaPecas();
+  atualizarOrcamento();
+}
+
+function filtrarSistema(chave) {
+  sistemaAtivo = chave;
+  document.querySelectorAll('#sistemas button').forEach((b) => b.classList.toggle('ativo', (b.dataset.sistema || null) === chave));
+  if (selecionada && chave && selecionada.info.sistema !== chave) fecharFicha();
+  pintarTudo();
+}
+
+function abrirGaveta(id) {
+  fecharGavetas();
+  fecharFicha();
+  $(id).hidden = false;
+  if (id === 'gavetaPecas') { montarListaPecas(); $('busca').focus({ preventScroll: true }); }
+}
+function fecharGavetas() { $('gavetaPecas').hidden = true; $('gavetaOrcamento').hidden = true; }
+
+function itemPeca(p, extra) {
+  const b = document.createElement('button');
+  b.type = 'button';
+  const ponto = document.createElement('i');
+  ponto.className = 'ponto ' + (status[p.id] || '');
+  b.append(ponto, document.createTextNode(nomeCompleto(p)));
+  if (extra) b.append(Object.assign(document.createElement('em'), { textContent: extra }));
+  b.addEventListener('click', () => {
+    if (sistemaAtivo && sistemaAtivo !== p.info.sistema) filtrarSistema(null);
+    if (modo === 'lataria' && !p.doModelo) { modo = 'raiox'; aplicarModo(); }
+    selecionar(p, true);
+  });
+  return b;
+}
+
+function montarListaPecas() {
+  const termo = $('busca').value.trim().toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '');
+  const lista = $('listaPecas');
+  lista.replaceChildren();
+  for (const [chave, nome] of Object.entries(SISTEMAS)) {
+    const doSistema = [...pecas.values()]
+      .filter((p) => p.info.sistema === chave)
+      .filter((p) => !termo || (nomeCompleto(p) + ' ' + p.info.faz).toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').includes(termo))
+      .sort((a, b) => nomeCompleto(a).localeCompare(nomeCompleto(b), 'pt'));
+    if (!doSistema.length) continue;
+    lista.append(Object.assign(document.createElement('h4'), { textContent: nome }));
+    for (const p of doSistema) lista.append(itemPeca(p));
+  }
+  if (!lista.childElementCount) lista.append(Object.assign(document.createElement('div'), { className: 'vazio', textContent: 'Nenhuma peça com esse nome.' }));
+}
+
+function marcadas() {
+  return [...pecas.values()].filter((p) => status[p.id] === 'trocar' || status[p.id] === 'atencao')
+    .sort((a, b) => (status[a.id] === 'trocar' ? 0 : 1) - (status[b.id] === 'trocar' ? 0 : 1));
+}
+
+function atualizarOrcamento() {
+  const itens = marcadas();
+  const qtd = $('qtdOrcamento');
+  qtd.textContent = itens.length;
+  qtd.classList.toggle('zero', itens.length === 0);
+  const lista = $('listaOrcamento');
+  lista.replaceChildren();
+  if (!itens.length) {
+    lista.append(Object.assign(document.createElement('div'), { className: 'vazio', textContent: 'Nenhuma peça marcada ainda. Clique numa peça e marque Atenção ou Trocar.' }));
+    return;
+  }
+  for (const p of itens) lista.append(itemPeca(p, NOME_STATUS[status[p.id]]));
+  if ($('gavetaPecas').hidden === false) montarListaPecas();
+}
+
+async function copiarResumo() {
+  const itens = marcadas();
+  const linhas = itens.length
+    ? itens.map((p) => `${status[p.id] === 'trocar' ? '🔴 Trocar' : '🟡 Atenção'}: ${nomeCompleto(p)}`)
+    : ['Nenhuma peça marcada.'];
+  const texto = [`*Avaliação ${CFG.artigo}*`, '', ...linhas, '', 'Valores: a oficina envia em seguida.'].join('\n');
+  const botao = $('copiarResumo');
+  try {
+    await navigator.clipboard.writeText(texto);
+    botao.textContent = 'Copiado!';
+  } catch {
+    botao.textContent = 'Não deu para copiar';
+  }
+  setTimeout(() => { botao.textContent = 'Copiar resumo para o WhatsApp'; }, 1800);
+}
+
+// ---------------------------------------------------------------------------
+// Laço de desenho
+// ---------------------------------------------------------------------------
+function ajustarTamanho() {
+  const w = window.innerWidth, h = window.innerHeight;
+  renderer.setSize(w, h, false);
+  camera.aspect = w / h;
+  camera.fov = w < 760 ? 50 : 38;
+  // no celular a ficha cobre a metade de baixo: sobe a imagem para a peça ficar à vista
+  const painelAberto = !$('ficha').hidden || !$('gavetaPecas').hidden || !$('gavetaOrcamento').hidden;
+  if (w < 760 && painelAberto) camera.setViewOffset(w, h, 0, h * 0.26, w, h);
+  else camera.clearViewOffset();
+  camera.updateProjectionMatrix();
+}
+new MutationObserver(ajustarTamanho).observe(document.body, { subtree: true, attributes: true, attributeFilter: ['hidden'] });
+window.addEventListener('resize', ajustarTamanho);
+ajustarTamanho();
+
+const relogio = new THREE.Clock();
+renderer.setAnimationLoop(() => {
+  const dt = Math.min(relogio.getDelta(), 0.05);
+  if (voo) {
+    voo.t = Math.min(1, voo.t + dt / 0.7);
+    const k = 1 - Math.pow(1 - voo.t, 3);
+    controles.target.lerpVectors(voo.alvoIni, voo.alvoFim, k);
+    camera.position.lerpVectors(voo.camIni, voo.camFim, k);
+    if (voo.t >= 1) voo = null;
+  }
+  controles.update();
+  if (ultimoMov && !voo) {
+    definirSobre(pecaEm(ultimoMov.clientX, ultimoMov.clientY), ultimoMov);
+    ultimoMov = null;
+  }
+  renderer.render(cena, camera);
+});
+
+// atalho para testes no console
+window.oficina3d = { pecas, cena, camera, controles, veiculo, mecanica, selecionar: (id) => selecionar(pecas.get(id), true) };
+
+// ---------------------------------------------------------------------------
+// Escolha do veículo (troca pela URL: ?v=picape)
+// ---------------------------------------------------------------------------
+(function montarEscolha() {
+  const sel = $('veiculo');
+  const grupos = {};
+  for (const [id, v] of Object.entries(VEICULOS)) {
+    if (!PRONTOS.includes(v.mecanica)) continue;
+    if (!grupos[v.grupo]) sel.append(grupos[v.grupo] = Object.assign(document.createElement('optgroup'), { label: v.grupo }));
+    grupos[v.grupo].append(new Option(v.nome, id, false, id === ID_VEICULO));
+  }
+  sel.addEventListener('change', () => { location.search = '?v=' + sel.value; });
+  document.title = `Oficina 3D · ${CFG.nome}`;
+  $('creditos').textContent = `Modelo: ${CFG.credito}. Peças mecânicas: feitas em código.`;
+  $('caixaInterior').hidden = !CFG.interior;
+  $('tituloPecas').textContent = CFG.mecanica === 'moto' ? 'Peças da moto' : 'Peças do veículo';
+})();
+carregarVeiculo();
