@@ -28,6 +28,7 @@
       <button type="button" data-modo="mecanica">Só mecânica</button>
     </div>
     <div class="acoes">
+      <button type="button" id="btnLivre" aria-pressed="false" title="Câmera livre (tecla C)"><span class="ico" aria-hidden="true">✥</span><span class="txt">Câmera livre</span></button>
       <button type="button" id="btnPecas">Peças</button>
       <button type="button" id="btnOrcamento">Orçamento <b id="qtdOrcamento">0</b></button>
     </div>
@@ -80,6 +81,14 @@
     </div>
   </aside>
 
+  <div class="livre" id="controlesLivre" hidden>
+    <div class="joystick" id="joystick" aria-label="Andar"><i id="manche"></i></div>
+    <div class="altura">
+      <button type="button" id="sobe" aria-label="Subir">▲</button>
+      <button type="button" id="desce" aria-label="Descer">▼</button>
+    </div>
+    <button type="button" class="sair" id="sairLivre">Sair da câmera livre</button>
+  </div>
   <div class="rotulo" id="rotulo" hidden></div>
   <div class="dica-uso" id="dicaUso">Arraste para girar · pinça ou roda para zoom · toque numa peça</div>
   <div class="carregando" id="carregando"><div class="barra"><i id="progresso"></i></div><span>Carregando o veículo…</span></div>

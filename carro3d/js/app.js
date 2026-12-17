@@ -12,7 +12,7 @@ import { VEICULOS, PADRAO } from './veiculos.js';
 
 const ID_VEICULO = VEICULOS[new URLSearchParams(location.search).get('v')] ? new URLSearchParams(location.search).get('v') : PADRAO;
 const CFG = VEICULOS[ID_VEICULO];
-const PRONTOS = ['carro']; // os outros entram quando as peças estiverem prontas
+const PRONTOS = ['carro', 'picape', 'moto']; // os outros entram quando as peças estiverem prontas
 const MODULO_PECAS = { carro: './pecas.js', picape: './pecas_picape.js', moto: './pecas_moto.js' };
 // medidas do hatch, onde as peças de pecas.js foram encaixadas (os outros carros usam as mesmas peças, esticadas)
 const HATCH = { entreEixos: 2.313, bitola: 1.292, raio: 0.318, chao: -0.687, meio: -0.0485 };
@@ -103,7 +103,7 @@ const matFantasma = new THREE.ShaderMaterial({
 const pecas = new Map(); // id → { id, base, lado, info, raiz, malhas[], centro, direcao, doModelo }
 const lataria = { corpo: [], vidros: [], interior: [] };
 let modo = 'raiox';
-let sistemaAtivo = null;
+const sistemas = new Set(); // sistemas escolhidos no filtro (vazio = tudo)
 let selecionada = null;
 let sobre = null;
 let explosao = 0;
@@ -339,7 +339,8 @@ function carregarVeiculo() {
 
 // câmera inicial conforme o tamanho do veículo
 function enquadrar() {
-  const caixa = new THREE.Box3().setFromObject(veiculo);
+  const caixa = new THREE.Box3();
+  veiculo.traverse((o) => { if (o.isMesh && o.visible) caixa.expandByObject(o); }); // ignora o disco de chão escondido
   const tam = caixa.getSize(new THREE.Vector3());
   const L = Math.max(tam.x, tam.z);
   controles.target.set(0, tam.y * 0.42, L * 0.04);
@@ -392,10 +393,47 @@ function aplicarModo() {
 // ---------------------------------------------------------------------------
 // Pintura de cada peça: status, seleção, filtro de sistema
 // ---------------------------------------------------------------------------
-const AZUL_SEL = new THREE.Color(0x2f7dff);
+// peça selecionada: amarelo vivo pulsando, com uma aura que brilha em volta
+const COR_SEL = new THREE.Color(0xffc400);
+const matAura = new THREE.ShaderMaterial({
+  uniforms: { cor: { value: new THREE.Color(0xffd21a) }, pulso: { value: 1 }, espessura: { value: 0.006 } },
+  vertexShader: `
+    uniform float espessura;
+    varying vec3 vN; varying vec3 vV;
+    void main() {
+      vec4 mv = modelViewMatrix * vec4(position + normal * espessura, 1.0);
+      vN = normalize(normalMatrix * normal);
+      vV = normalize(-mv.xyz);
+      gl_Position = projectionMatrix * mv;
+    }`,
+  fragmentShader: `
+    uniform vec3 cor; uniform float pulso;
+    varying vec3 vN; varying vec3 vV;
+    void main() {
+      float borda = pow(1.0 - abs(dot(normalize(vN), normalize(vV))), 1.6);
+      gl_FragColor = vec4(cor * (0.6 + 1.6 * borda) * pulso, (0.15 + 0.85 * borda) * pulso);
+    }`,
+  transparent: true,
+  blending: THREE.AdditiveBlending,
+  depthWrite: false,
+});
+let auras = [];
+function trocarAura(p) {
+  for (const a of auras) a.parent && a.parent.remove(a);
+  auras = [];
+  if (!p) return;
+  for (const m of p.malhas) {
+    if (!m.geometry.attributes.normal || m.userData.capa) continue;
+    const a = new THREE.Mesh(m.geometry, matAura);
+    a.renderOrder = 20;
+    a.raycast = () => {}; // a aura não atrapalha o clique
+    m.add(a);
+    auras.push(a);
+  }
+}
 function pintar(p) {
   const st = status[p.id];
-  const foraDoFiltro = sistemaAtivo && p.info.sistema !== sistemaAtivo;
+  const foraDoFiltro = sistemas.size > 0 && !sistemas.has(p.info.sistema);
   const sel = selecionada === p;
   const hover = sobre === p && !sel;
   for (const m of p.malhas) {
@@ -408,7 +446,7 @@ function pintar(p) {
     if (b.emissivo) {
       mat.emissive.copy(b.emissivo);
       if (st) mat.emissive.copy(CORES_STATUS[st]).multiplyScalar(0.22);
-      if (sel) mat.emissive.copy(AZUL_SEL).multiplyScalar(0.55);
+      if (sel) mat.emissive.copy(COR_SEL);
       else if (hover) mat.emissive.add(new THREE.Color(0x1c3550));
     }
     // pneus ficam meio transparentes no raio-X, para ver os freios
@@ -442,7 +480,7 @@ let inicioToque = null;
 function alvos() {
   const lista = [];
   for (const p of pecas.values()) {
-    if (sistemaAtivo && p.info.sistema !== sistemaAtivo) continue;
+    if (sistemas.size && !sistemas.has(p.info.sistema)) continue;
     if (!p.doModelo && !mecanica.visible) continue;
     for (const m of p.malhas) if (m.visible && !m.userData.capa) lista.push(m);
   }
@@ -509,10 +547,11 @@ function voarPara(p) {
 function selecionar(p, voar) {
   const antes = selecionada;
   selecionada = p;
-  if (antes) pintar(antes);
+  if (antes) { pintar(antes); for (const m of antes.malhas) if (m.material.emissiveIntensity !== undefined) m.material.emissiveIntensity = 1; }
   pintar(p);
+  trocarAura(p);
   mostrarFicha(p);
-  if (voar) voarPara(p);
+  if (voar && !livre.ativo) voarPara(p);
   fecharGavetas();
 }
 
@@ -534,7 +573,8 @@ function fecharFicha() {
   $('ficha').hidden = true;
   const antes = selecionada;
   selecionada = null;
-  if (antes) pintar(antes);
+  trocarAura(null);
+  if (antes) { pintar(antes); for (const m of antes.malhas) if (m.material.emissiveIntensity !== undefined) m.material.emissiveIntensity = 1; }
 }
 
 $('fecharFicha').addEventListener('click', fecharFicha);
@@ -591,10 +631,17 @@ function montarInterface() {
   atualizarOrcamento();
 }
 
+// cada botão liga e desliga o seu sistema; "Tudo" limpa a escolha
 function filtrarSistema(chave) {
-  sistemaAtivo = chave;
-  document.querySelectorAll('#sistemas button').forEach((b) => b.classList.toggle('ativo', (b.dataset.sistema || null) === chave));
-  if (selecionada && chave && selecionada.info.sistema !== chave) fecharFicha();
+  if (!chave) sistemas.clear();
+  else if (sistemas.has(chave)) sistemas.delete(chave);
+  else sistemas.add(chave);
+  document.querySelectorAll('#sistemas button').forEach((b) => {
+    const k = b.dataset.sistema || null;
+    b.classList.toggle('ativo', k ? sistemas.has(k) : sistemas.size === 0);
+    b.setAttribute('aria-pressed', String(k ? sistemas.has(k) : sistemas.size === 0));
+  });
+  if (selecionada && sistemas.size && !sistemas.has(selecionada.info.sistema)) fecharFicha();
   pintarTudo();
 }
 
@@ -614,7 +661,7 @@ function itemPeca(p, extra) {
   b.append(ponto, document.createTextNode(nomeCompleto(p)));
   if (extra) b.append(Object.assign(document.createElement('em'), { textContent: extra }));
   b.addEventListener('click', () => {
-    if (sistemaAtivo && sistemaAtivo !== p.info.sistema) filtrarSistema(null);
+    if (sistemas.size && !sistemas.has(p.info.sistema)) filtrarSistema(p.info.sistema);
     if (modo === 'lataria' && !p.doModelo) { modo = 'raiox'; aplicarModo(); }
     selecionar(p, true);
   });
@@ -701,13 +748,124 @@ renderer.setAnimationLoop(() => {
     camera.position.lerpVectors(voo.camIni, voo.camFim, k);
     if (voo.t >= 1) voo = null;
   }
-  controles.update();
+  if (livre.ativo) andarLivre(dt);
+  else controles.update();
   if (ultimoMov && !voo) {
     definirSobre(pecaEm(ultimoMov.clientX, ultimoMov.clientY), ultimoMov);
     ultimoMov = null;
   }
+  if (selecionada) {
+    // pulso: a peça e a aura "respiram" juntas
+    const t = relogio.elapsedTime;
+    const pulso = 0.55 + 0.45 * Math.sin(t * 5.5);
+    matAura.uniforms.pulso.value = 0.45 + 0.75 * pulso;
+    matAura.uniforms.espessura.value = (controles.maxDistance / 2.6) * (0.0016 + 0.0014 * pulso);
+    for (const m of selecionada.malhas) if (m.material.emissiveIntensity !== undefined) m.material.emissiveIntensity = 0.35 + 0.9 * pulso;
+  }
   renderer.render(cena, camera);
 });
+
+// ---------------------------------------------------------------------------
+// Câmera livre: anda pelo veículo como num jogo
+// Computador: WASD ou setas para andar, Q/E para descer e subir, Shift corre, arrastar o mouse olha.
+// Celular: arrastar o dedo olha; o controle redondo anda; ▲ ▼ sobem e descem.
+// ---------------------------------------------------------------------------
+const livre = { ativo: false, yaw: 0, pitch: 0, teclas: new Set(), olhar: null, joy: { x: 0, y: 0 }, altura: 0 };
+const toque = window.matchMedia('(pointer: coarse)').matches;
+
+function alternarLivre() {
+  livre.ativo = !livre.ativo;
+  $('btnLivre').classList.toggle('ativo', livre.ativo);
+  $('btnLivre').setAttribute('aria-pressed', String(livre.ativo));
+  $('controlesLivre').hidden = !livre.ativo;
+  controles.enabled = !livre.ativo;
+  const dica = $('dicaUso');
+  if (livre.ativo) {
+    voo = null;
+    const d = controles.target.clone().sub(camera.position).normalize();
+    livre.yaw = Math.atan2(-d.x, -d.z);
+    livre.pitch = Math.asin(THREE.MathUtils.clamp(d.y, -1, 1));
+    dica.textContent = toque ? 'Arraste para olhar · use o controle para andar' : 'WASD ou setas: andar · Q/E: descer e subir · Shift: rápido · arraste para olhar';
+  } else {
+    const d = new THREE.Vector3(0, 0, -1).applyEuler(camera.rotation);
+    controles.target.copy(camera.position).addScaledVector(d, controles.maxDistance / 2.6 * 0.4);
+    dica.textContent = 'Arraste para girar · pinça ou roda para zoom · toque numa peça';
+  }
+  dica.classList.remove('some');
+  clearTimeout(alternarLivre.t);
+  alternarLivre.t = setTimeout(() => dica.classList.add('some'), 5000);
+}
+
+function andarLivre(dt) {
+  camera.rotation.set(livre.pitch, livre.yaw, 0, 'YXZ');
+  const t = livre.teclas;
+  const frente = (t.has('KeyW') || t.has('ArrowUp') ? 1 : 0) - (t.has('KeyS') || t.has('ArrowDown') ? 1 : 0) - livre.joy.y;
+  const lado = (t.has('KeyD') || t.has('ArrowRight') ? 1 : 0) - (t.has('KeyA') || t.has('ArrowLeft') ? 1 : 0) + livre.joy.x;
+  const sobe = (t.has('KeyE') || t.has('Space') ? 1 : 0) - (t.has('KeyQ') ? 1 : 0) + livre.altura;
+  if (!frente && !lado && !sobe) return;
+  const L = controles.maxDistance / 2.6;
+  const vel = L * 0.35 * (t.has('ShiftLeft') || t.has('ShiftRight') ? 2.5 : 1) * dt;
+  const dir = new THREE.Vector3(0, 0, -1).applyEuler(camera.rotation);
+  const direita = new THREE.Vector3(Math.cos(livre.yaw), 0, -Math.sin(livre.yaw));
+  camera.position.addScaledVector(dir, frente * vel).addScaledVector(direita, lado * vel);
+  camera.position.y = Math.max(0.05, camera.position.y + sobe * vel);
+}
+
+canvas.addEventListener('pointerdown', (e) => {
+  if (!livre.ativo) return;
+  livre.olhar = { id: e.pointerId, x: e.clientX, y: e.clientY };
+});
+window.addEventListener('pointermove', (e) => {
+  const o = livre.olhar;
+  if (!livre.ativo || !o || o.id !== e.pointerId) return;
+  const k = toque ? 0.006 : 0.004;
+  livre.yaw -= (e.clientX - o.x) * k;
+  livre.pitch = THREE.MathUtils.clamp(livre.pitch - (e.clientY - o.y) * k, -1.5, 1.5);
+  o.x = e.clientX; o.y = e.clientY;
+});
+window.addEventListener('pointerup', (e) => { if (livre.olhar && livre.olhar.id === e.pointerId) livre.olhar = null; });
+canvas.addEventListener('wheel', (e) => {
+  if (!livre.ativo) return;
+  e.preventDefault();
+  const dir = new THREE.Vector3(0, 0, -1).applyEuler(camera.rotation);
+  camera.position.addScaledVector(dir, -e.deltaY * 0.0015 * (controles.maxDistance / 2.6) * 0.3);
+}, { passive: false });
+window.addEventListener('keydown', (e) => {
+  if (e.target.closest('input, select, textarea')) return;
+  if (e.code === 'KeyC' && !e.ctrlKey && !e.metaKey) { alternarLivre(); return; }
+  if (!livre.ativo) return;
+  livre.teclas.add(e.code);
+  if (e.code.startsWith('Arrow') || e.code === 'Space') e.preventDefault();
+});
+window.addEventListener('keyup', (e) => livre.teclas.delete(e.code));
+window.addEventListener('blur', () => livre.teclas.clear());
+
+// controle redondo (joystick) para o celular
+(function joystick() {
+  const base = $('joystick'), manche = $('manche');
+  let id = null;
+  const mover = (e) => {
+    const r = base.getBoundingClientRect();
+    let x = (e.clientX - (r.left + r.width / 2)) / (r.width / 2);
+    let y = (e.clientY - (r.top + r.height / 2)) / (r.height / 2);
+    const n = Math.hypot(x, y);
+    if (n > 1) { x /= n; y /= n; }
+    livre.joy.x = x; livre.joy.y = y;
+    manche.style.transform = `translate(${x * 34}px, ${y * 34}px)`;
+  };
+  const soltar = () => { id = null; livre.joy.x = livre.joy.y = 0; manche.style.transform = ''; };
+  base.addEventListener('pointerdown', (e) => { id = e.pointerId; base.setPointerCapture(id); mover(e); });
+  base.addEventListener('pointermove', (e) => { if (e.pointerId === id) mover(e); });
+  base.addEventListener('pointerup', soltar);
+  base.addEventListener('pointercancel', soltar);
+  for (const [bid, valor] of [['sobe', 1], ['desce', -1]]) {
+    const b = $(bid);
+    b.addEventListener('pointerdown', (e) => { b.setPointerCapture(e.pointerId); livre.altura = valor; });
+    for (const ev of ['pointerup', 'pointercancel']) b.addEventListener(ev, () => { livre.altura = 0; });
+  }
+  $('btnLivre').addEventListener('click', alternarLivre);
+  $('sairLivre').addEventListener('click', alternarLivre);
+})();
 
 // atalho para testes no console
 window.oficina3d = { pecas, cena, camera, controles, veiculo, mecanica, selecionar: (id) => selecionar(pecas.get(id), true) };

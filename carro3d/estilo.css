@@ -129,3 +129,21 @@ button { font: inherit; color: inherit; cursor: pointer; }
   .dica-uso { top: 116px; white-space: nowrap; font-size: 12px; }
   .creditos { display: none; }
 }
+
+/* Câmera livre */
+.acoes button.ativo { background: var(--azul); color: #06121f; border-color: var(--azul); }
+.acoes .ico { display: none; }
+.livre { position: fixed; left: 16px; bottom: 74px; display: flex; align-items: flex-end; gap: 14px; z-index: 5; }
+.livre .joystick, .livre .altura { display: none; }
+.livre .sair { padding: 8px 12px; border-radius: 10px; background: var(--painel); border: 1px solid var(--borda); }
+@media (pointer: coarse) {
+  .livre .joystick { display: grid; place-items: center; width: 112px; height: 112px; border-radius: 50%; background: rgba(20, 27, 36, 0.7); border: 1px solid var(--borda); touch-action: none; }
+  .livre .joystick i { width: 44px; height: 44px; border-radius: 50%; background: var(--azul); opacity: 0.85; transition: transform 0.05s; }
+  .livre .altura { display: flex; flex-direction: column; gap: 10px; }
+  .livre .altura button { width: 48px; height: 48px; border-radius: 12px; background: rgba(20, 27, 36, 0.8); border: 1px solid var(--borda); font-size: 18px; touch-action: none; }
+  .livre .sair { position: fixed; left: 50%; transform: translateX(-50%); top: 132px; bottom: auto; }
+}
+@media (max-width: 760px) {
+  .acoes .ico { display: inline; }
+  .acoes .txt { display: none; }
+}

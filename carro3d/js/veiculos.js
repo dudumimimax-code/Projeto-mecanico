@@ -59,12 +59,12 @@ export const VEICULOS = {
   },
   sedan: {
     nome: 'Sedã', grupo: 'Carros', artigo: 'do seu carro', mecanica: 'carro',
-    modelo: PACOTE, doPacote: 'Sedan_Body', inverter: false,
+    modelo: PACOTE, doPacote: 'Sedan_Body', inverter: true,
     classificar: classificarPacote, credito: CRED_PACOTE,
   },
   suv: {
     nome: 'SUV', grupo: 'Carros', artigo: 'do seu carro', mecanica: 'carro',
-    modelo: PACOTE, doPacote: 'SUV_Body', inverter: false,
+    modelo: PACOTE, doPacote: 'SUV_Body', inverter: true,
     classificar: classificarPacote, credito: CRED_PACOTE,
   },
   minivan: {
@@ -84,7 +84,8 @@ export const VEICULOS = {
     modelo: '../assets/modelos/moto_street.glb',
     // escaneamento 3D: veio de frente para z −, numa calçada. Giramos e tiramos o chão e o meio-fio.
     ajuste: { escala: 4.8, rotY: Math.PI, centro: [-0.067, 0.004, 0.025] },
-    recortar: (p) => p.y < 0.0085 || (p.x > -0.012 && p.y < 0.042) || (p.y < 0.045 && p.x < -0.13),
+    recortar: (p) => p.y < 0.0085 || (p.x > -0.012 && p.y < 0.042) || (p.y < 0.045 && p.x < -0.13)
+      || (p.y < 0.03 && (p.z < -0.178 || p.z > 0.228 || (p.z > -0.055 && p.z < 0.105))), // sobras da calçada fora dos pneus
     medidas: { entreEixos: 1.373, raio: 0.278 },
     classificar: () => ({ tipo: 'corpo' }),
     credito: '“MOTOLAND Motorcycle”, de Neo_minigan (Sketchfab, CC-BY 4.0)',
